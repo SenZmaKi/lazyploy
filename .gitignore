@@ -1,0 +1,6 @@
+dokploy/
+create-fastapi-app/
+dokploy-sentry/
+
+__pycache__/
+.venv/
