@@ -6,15 +6,45 @@ All methods raise DokployError on non-2xx responses.
 
 from __future__ import annotations
 
+import re
+import string
 from dataclasses import dataclass
 
 import httpx
+
+# Dokploy enforces this regex on Postgres passwords at the API level.
+# Forbidden chars: $ ! ' " \ / and spaces.
+_PG_PASSWORD_PATTERN = re.compile(r"^[a-zA-Z0-9@#%^&*()\-_+=\[\]{}|;:,.<>?~`]*$")
+_PG_SAFE_CHARS = string.ascii_letters + string.digits + "@#%^&*()_+-=[]{}|;:,.<>?~`"
+
+
+def sanitize_pg_password(password: str) -> str:
+    """
+    Remove characters forbidden by Dokploy's postgres password regex so we
+    don't fail the API validation.  Forbidden chars: $  !  '  "  \\  /  space.
+    """
+    return "".join(c for c in password if c in _PG_SAFE_CHARS)
+
+
+def is_valid_pg_password(password: str) -> bool:
+    return bool(_PG_PASSWORD_PATTERN.match(password))
 
 
 class DokployError(Exception):
     def __init__(self, status_code: int, message: str) -> None:
         self.status_code = status_code
         super().__init__(f"Dokploy API error {status_code}: {message}")
+
+
+@dataclass
+class Domain:
+    domain_id: str
+    host: str
+    port: int
+    https: bool
+    # "letsencrypt" | "none" | "custom"
+    certificate_type: str
+    application_id: str
 
 
 @dataclass
@@ -151,10 +181,14 @@ class DokployClient:
     # Application API
     # ------------------------------------------------------------------
 
-    def create_application(self, name: str, environment_id: str) -> Application:
+    def create_application(
+        self, name: str, app_name: str, environment_id: str
+    ) -> Application:
+        # Pass appName so the Docker service name uses the user's chosen prefix
+        # (Dokploy will still append a 6-char random suffix, e.g. my-api-a3kx9z).
         data = self._post(
             "/api/application.create",
-            {"name": name, "environmentId": environment_id},
+            {"name": name, "appName": app_name, "environmentId": environment_id},
         )
         assert isinstance(data, dict)
         return Application(
@@ -168,13 +202,21 @@ class DokployClient:
         self,
         application_id: str,
         docker_image: str,
+        username: str = "",
+        password: str = "",
+        registry_url: str = "",
     ) -> None:
-        """Set the application source to a Docker image (GHCR)."""
+        """Set the application source to a Docker image (e.g. GHCR public image).
+        username/password/registryUrl are required by the API schema even for
+        public images — pass empty strings for public registries."""
         self._post(
             "/api/application.saveDockerProvider",
             {
                 "applicationId": application_id,
                 "dockerImage": docker_image,
+                "username": username,
+                "password": password,
+                "registryUrl": registry_url,
             },
         )
 
@@ -233,17 +275,21 @@ class DokployClient:
     def create_postgres(
         self,
         name: str,
+        app_name: str,
         environment_id: str,
         database_name: str,
         database_user: str,
         database_password: str,
-        docker_image: str = "postgres:16",
+        docker_image: str = "postgres:18",
     ) -> PostgresDatabase:
         """Create a managed PostgreSQL service under the given environment."""
+        # Pass appName so the Docker service name uses the user's chosen prefix
+        # (Dokploy will still append a 6-char random suffix, e.g. my-db-a3kx9z).
         data = self._post(
             "/api/postgres.create",
             {
                 "name": name,
+                "appName": app_name,
                 "environmentId": environment_id,
                 "databaseName": database_name,
                 "databaseUser": database_user,
@@ -260,6 +306,23 @@ class DokployClient:
             database_user=data["databaseUser"],
             database_password=data["databasePassword"],
         )
+
+    def update_postgres(
+        self,
+        postgres_id: str,
+        database_name: str | None = None,
+        database_user: str | None = None,
+        database_password: str | None = None,
+    ) -> None:
+        """Partially update an existing PostgreSQL service's credentials."""
+        body: dict = {"postgresId": postgres_id}
+        if database_name is not None:
+            body["databaseName"] = database_name
+        if database_user is not None:
+            body["databaseUser"] = database_user
+        if database_password is not None:
+            body["databasePassword"] = database_password
+        self._post("/api/postgres.update", body)
 
     def deploy_postgres(self, postgres_id: str) -> None:
         """Start/deploy the PostgreSQL service."""
@@ -290,3 +353,68 @@ class DokployClient:
                 if pg["name"] == db_name:
                     return self.get_postgres(pg["postgresId"])
         return None
+
+    # ------------------------------------------------------------------
+    # Domain API
+    # ------------------------------------------------------------------
+
+    def _parse_domain(self, data: dict) -> Domain:
+        return Domain(
+            domain_id=data["domainId"],
+            host=data["host"],
+            port=int(data.get("port") or 3000),
+            https=bool(data.get("https", False)),
+            certificate_type=data.get("certificateType", "none"),
+            application_id=data.get("applicationId", ""),
+        )
+
+    def list_domains(self, application_id: str) -> list[Domain]:
+        """Return all domains attached to an application."""
+        data = self._get(
+            "/api/domain.byApplicationId",
+            {"applicationId": application_id},
+        )
+        items: list[dict] = data if isinstance(data, list) else []
+        return [self._parse_domain(d) for d in items]
+
+    def create_domain(
+        self,
+        application_id: str,
+        host: str,
+        port: int,
+        https: bool,
+        certificate_type: str = "none",
+    ) -> Domain:
+        """Create a domain entry for an application."""
+        data = self._post(
+            "/api/domain.create",
+            {
+                "applicationId": application_id,
+                "host": host,
+                "port": port,
+                "https": https,
+                "certificateType": certificate_type,
+            },
+        )
+        assert isinstance(data, dict)
+        return self._parse_domain(data)
+
+    def update_domain(
+        self,
+        domain_id: str,
+        host: str,
+        port: int,
+        https: bool,
+        certificate_type: str = "none",
+    ) -> None:
+        """Update an existing domain entry."""
+        self._post(
+            "/api/domain.update",
+            {
+                "domainId": domain_id,
+                "host": host,
+                "port": port,
+                "https": https,
+                "certificateType": certificate_type,
+            },
+        )

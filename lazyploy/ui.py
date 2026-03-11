@@ -4,6 +4,7 @@ ui — interactive CLI prompts and Rich output helpers.
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import Any
 
@@ -14,6 +15,10 @@ from rich.text import Text
 
 console = Console()
 err_console = Console(stderr=True)
+
+# Dokploy's allowed password character set (mirrors server-side validation).
+# Forbidden: $ ! ' " \ / and whitespace.
+_PG_PASSWORD_RE = re.compile(r"^[a-zA-Z0-9@#%^&*()\-_+=\[\]{}|;:,.<>?~`]+$")
 
 
 # ---------------------------------------------------------------------------
@@ -112,17 +117,43 @@ def prompt_select_org(org_names: list[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def prompt_app_name(default: str | None = None) -> str:
-    kwargs: dict[str, Any] = {
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*$")
+
+
+def _slug_validate(v: str) -> bool | str:
+    s = v.strip()
+    if not s:
+        return "Cannot be empty"
+    if not _SLUG_RE.match(s):
+        return "Only lowercase letters, digits, and hyphens allowed; must start with a letter or digit"
+    return True
+
+
+def prompt_app_name(default: str | None = None) -> tuple[str, str]:
+    """
+    Returns (display_name, swarm_service_name).
+    Asks for the display name first, then the Docker Swarm service name prefix
+    (pre-filled as the slugified display name).
+    """
+    name_kwargs: dict[str, Any] = {
         "validate": lambda v: True if v.strip() else "Cannot be empty",
     }
     if default:
-        kwargs["default"] = default
-    return _q(
+        name_kwargs["default"] = default
+    display_name: str = _q(
         questionary.text,
         "Application name (display name in Dokploy):",
-        **kwargs,
+        **name_kwargs,
     )
+
+    slug_default = display_name.strip().lower().replace(" ", "-")
+    slug: str = _q(
+        questionary.text,
+        "Docker Swarm service name prefix (Dokploy will append a short random suffix):",
+        default=slug_default,
+        validate=_slug_validate,
+    )
+    return display_name.strip(), slug.strip()
 
 
 def prompt_project_name(
@@ -172,11 +203,12 @@ def prompt_postgres_config(
     db_user: str | None = None,
     db_password: str | None = None,
     db_service_name: str | None = None,
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, str, str]:
     """
     Prompt for PostgreSQL connection details, pre-filling from parsed env.
-    Returns (service_name, db_name, db_user, db_password).
-    service_name is the Dokploy display name for the database service.
+    Returns (service_name, swarm_name_slug, db_name, db_user, db_password).
+    service_name is the Dokploy display name; swarm_name_slug is the Docker
+    Swarm service name prefix (Dokploy appends a 6-char random suffix).
     """
     svc_kwargs: dict[str, Any] = {
         "validate": lambda v: True if v.strip() else "Cannot be empty",
@@ -188,6 +220,14 @@ def prompt_postgres_config(
         questionary.text,
         "Database service name in Dokploy (display name):",
         **svc_kwargs,
+    )
+
+    slug_default = service_name.strip().lower().replace(" ", "-")
+    swarm_slug: str = _q(
+        questionary.text,
+        "Docker Swarm service name prefix (Dokploy will append a short random suffix):",
+        default=slug_default,
+        validate=_slug_validate,
     )
 
     name_kwargs: dict[str, Any] = {
@@ -208,9 +248,27 @@ def prompt_postgres_config(
 
     database_user: str = _q(questionary.text, "PostgreSQL user:", **user_kwargs)
 
-    pass_kwargs: dict[str, Any] = {}
+    pass_kwargs: dict[str, Any] = {
+        "validate": lambda v: (
+            True
+            if _PG_PASSWORD_RE.match(v)
+            else (
+                "Password contains forbidden characters. "
+                "Dokploy does not allow: $ ! ' \" \\ / or spaces. "
+                "Use letters, digits, and: @ # % ^ & * ( ) _ + - = [ ] { } | ; : , . < > ? ~ `"
+            )
+        ),
+    }
     if db_password:
-        pass_kwargs["default"] = db_password
+        # If the pre-filled password is invalid, don't pass it as default —
+        # force the user to enter a clean one.
+        if _PG_PASSWORD_RE.match(db_password):
+            pass_kwargs["default"] = db_password
+        else:
+            console.print(
+                "[yellow]![/yellow] The password from your env file contains "
+                "characters that Dokploy does not allow — please enter a new one."
+            )
 
     database_password: str = _q(
         questionary.password,
@@ -220,10 +278,50 @@ def prompt_postgres_config(
 
     return (
         service_name.strip(),
+        swarm_slug.strip(),
         database_name.strip(),
         database_user.strip(),
         database_password,
     )
+
+
+def prompt_domain_config(
+    default_host: str,
+    default_port: int = 8000,
+    default_https: bool = True,
+) -> tuple[str, int, bool, str]:
+    """
+    Prompt for domain configuration.
+    Returns (host, port, https, certificate_type).
+    certificate_type is "letsencrypt" when https=True, "none" otherwise.
+    """
+    host: str = _q(
+        questionary.text,
+        "Domain (hostname only, no https:// prefix):",
+        default=default_host,
+        validate=lambda v: True if v.strip() else "Cannot be empty",
+    )
+
+    port_raw: str = _q(
+        questionary.text,
+        "Container port (the port your app listens on inside Docker):",
+        default=str(default_port),
+        validate=lambda v: (
+            True
+            if v.strip().isdigit() and 1 <= int(v.strip()) <= 65535
+            else "Must be a number between 1 and 65535"
+        ),
+    )
+    port = int(port_raw.strip())
+
+    https: bool = _q(
+        questionary.confirm,
+        "Enable HTTPS (Let's Encrypt)?",
+        default=default_https,
+    )
+    certificate_type = "letsencrypt" if https else "none"
+
+    return host.strip(), port, https, certificate_type
 
 
 def prompt_confirm_summary(summary: dict[str, str]) -> bool:

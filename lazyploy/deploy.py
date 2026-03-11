@@ -6,8 +6,10 @@ Ties together: config, env_parser, dokploy_client, github_client, and ui.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlparse
 
 from lazyploy import ui
 from lazyploy.config import LazyployConfig, OrgConfig, load_config, save_config
@@ -42,8 +44,6 @@ def _parse_github_repo(remote_url: str) -> str | None:
     Extract 'owner/repo' from a GitHub remote URL.
     Handles both SSH (git@github.com:owner/repo.git) and HTTPS forms.
     """
-    import re
-
     # SSH: git@github.com:owner/repo.git
     m = re.match(r"git@github\.com:([^/]+/[^/]+?)(?:\.git)?$", remote_url)
     if m:
@@ -53,6 +53,31 @@ def _parse_github_repo(remote_url: str) -> str | None:
     if m:
         return m.group(1)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Domain helpers
+# ---------------------------------------------------------------------------
+
+
+def _default_domain(app_name: str, dokploy_url: str) -> str:
+    """
+    Derive a default domain from the app name and Dokploy URL.
+    e.g. app_name="gukas", dokploy_url="https://dokploy.gukas.com"
+         → "gukas.gukas.com"
+    Falls back to "<app-slug>.example.com" if the URL can't be parsed.
+    """
+    slug = app_name.strip().lower().replace(" ", "-")
+    try:
+        hostname = urlparse(dokploy_url).hostname or ""
+        # Take the last two labels: dokploy.gukas.com → gukas.com
+        parts = hostname.split(".")
+        if len(parts) >= 2:
+            base = ".".join(parts[-2:])
+            return f"{slug}.{base}"
+    except Exception:
+        pass
+    return f"{slug}.example.com"
 
 
 # ---------------------------------------------------------------------------
@@ -94,31 +119,45 @@ def _setup_postgres(
     parsed_postgres: PostgresConfig | None,
 ) -> PostgresDatabase:
     """
-    Interactively configure and create (or reuse) a PostgreSQL service.
+    Interactively configure and create (or update) a PostgreSQL service.
+    Idempotent: if a service with the given display name already exists,
+    its credentials are updated and it is re-deployed.
     Returns the PostgresDatabase with its internal hostname (app_name).
     """
-    # Suggest a service name derived from the app: "<app-name>-db"
-    suggested_service_name = f"{app_name}-db"
+    # Suggest a service name derived from the app: "<app-name>-database"
+    suggested_service_name = f"{app_name}-database"
 
-    pg_service_name, db_name, db_user, db_password = ui.prompt_postgres_config(
-        db_name=parsed_postgres.db_name if parsed_postgres else None,
-        db_user=parsed_postgres.db_user if parsed_postgres else None,
-        db_password=parsed_postgres.db_password if parsed_postgres else None,
-        db_service_name=suggested_service_name,
+    pg_service_name, pg_swarm_slug, db_name, db_user, db_password = (
+        ui.prompt_postgres_config(
+            db_name=parsed_postgres.db_name if parsed_postgres else None,
+            db_user=parsed_postgres.db_user if parsed_postgres else None,
+            db_password=parsed_postgres.db_password if parsed_postgres else None,
+            db_service_name=suggested_service_name,
+        )
     )
 
-    # Check if a service with this name already exists
+    # Check if a service with this display name already exists
     existing = client.find_postgres_in_project(project_id, pg_service_name)
     if existing:
         ui.warning(
-            f"PostgreSQL service [cyan]{pg_service_name}[/cyan] already exists "
-            f"in this project — reusing it."
+            f"PostgreSQL service [cyan]{pg_service_name}[/cyan] already exists — "
+            f"updating credentials and re-deploying."
         )
+        client.update_postgres(
+            postgres_id=existing.postgres_id,
+            database_name=db_name,
+            database_user=db_user,
+            database_password=db_password,
+        )
+        ui.step("Re-deploying PostgreSQL service…")
+        client.deploy_postgres(existing.postgres_id)
+        ui.success("PostgreSQL re-deployment triggered.")
         return existing
 
     ui.step(f"Creating PostgreSQL service [cyan]{pg_service_name}[/cyan]…")
     db = client.create_postgres(
         name=pg_service_name,
+        app_name=pg_swarm_slug,
         environment_id=environment_id,
         database_name=db_name,
         database_user=db_user,
@@ -129,7 +168,7 @@ def _setup_postgres(
         f"internal host: [cyan]{db.app_name}[/cyan])"
     )
 
-    ui.step(f"Deploying PostgreSQL service…")
+    ui.step("Deploying PostgreSQL service…")
     client.deploy_postgres(db.postgres_id)
     ui.success("PostgreSQL deployment triggered.")
 
@@ -162,7 +201,7 @@ def run_deploy() -> None:
 
     # 3. Determine app name
     app_name_default = parsed_env.app_name if parsed_env else None
-    app_name = ui.prompt_app_name(default=app_name_default)
+    app_name, app_name_slug = ui.prompt_app_name(default=app_name_default)
 
     # 4. Fetch existing projects and ask which one to use
     ui.step("Fetching Dokploy projects…")
@@ -213,7 +252,16 @@ def run_deploy() -> None:
     image_slug = app_name.lower().replace(" ", "-")
     docker_image = f"ghcr.io/{org.github_org.lower()}/{image_slug}:latest"
 
-    # 8. Determine GitHub repo
+    # 8. Domain configuration
+    default_domain = _default_domain(app_name, org.dokploy_url)
+    default_port = parsed_env.api_port if (parsed_env and parsed_env.api_port) else 8000
+    domain_host, domain_port, domain_https, certificate_type = ui.prompt_domain_config(
+        default_host=default_domain,
+        default_port=default_port,
+        default_https=True,
+    )
+
+    # 9. Determine GitHub repo
     remote_url = _git_remote_url(cwd)
     github_repo: str | None = None
     if remote_url:
@@ -223,11 +271,12 @@ def run_deploy() -> None:
 
     setup_gh_secrets = bool(github_repo) and gh.gh_available()
 
-    # 9. Show confirmation summary
+    # 10. Show confirmation summary
     summary: dict[str, str] = {
         "App name": app_name,
         "Project": project_name,
         "Docker image": docker_image,
+        "Domain": f"{'https' if domain_https else 'http'}://{domain_host} → port {domain_port}",
     }
     if parsed_env and parsed_env.raw:
         n_keys = len(parsed_env.raw)
@@ -250,19 +299,20 @@ def run_deploy() -> None:
         ui.warning("Aborted.")
         return
 
-    # 10. Create application in Dokploy
-    ui.step(f"Creating Dokploy application [cyan]{app_name}[/cyan]…")
+    # 11. Create or update application in Dokploy
+    ui.step(f"Configuring Dokploy application [cyan]{app_name}[/cyan]…")
     try:
         existing_app = client.find_application_in_project(project.project_id, app_name)
         if existing_app:
             application = existing_app
             ui.warning(
                 f"Application [cyan]{app_name}[/cyan] already exists in project "
-                f"[cyan]{project_name}[/cyan] — reusing it."
+                f"[cyan]{project_name}[/cyan] — updating its configuration."
             )
         else:
             application = client.create_application(
                 name=app_name,
+                app_name=app_name_slug,
                 environment_id=project.environment_id,
             )
             ui.success(f"Application created (id: {application.application_id})")
@@ -270,7 +320,7 @@ def run_deploy() -> None:
         ui.error(str(e))
         raise SystemExit(1)
 
-    # 11. Set Docker source
+    # 12. Set Docker source
     ui.step(f"Setting Docker image to [cyan]{docker_image}[/cyan]…")
     try:
         client.set_docker_source(
@@ -282,23 +332,69 @@ def run_deploy() -> None:
         ui.error(f"Failed to set Docker source: {e}")
         raise SystemExit(1)
 
-    # 12. Build env content and upload to Dokploy
-    #
-    #     If an env file was found, use its raw content directly.
-    #     If a Postgres database was created, override POSTGRES_HOST with the
-    #     internal Dokploy hostname (the Docker service's appName) so the app
-    #     container can reach the database on the shared dokploy-network.
+    # 13. Build env content and upload to Dokploy.
+    #     Detect mismatches between user-provided port / postgres creds and
+    #     what's in the env file, warn, and override both on disk and in the
+    #     payload sent to Dokploy.
     overrides: dict[str, str] = {}
+    env_file_updates: dict[str, str] = {}
+
     if postgres_db:
         overrides["POSTGRES_HOST"] = postgres_db.app_name
         overrides["POSTGRES_PORT"] = "5432"
+
+    # Port override: if user changed port away from what's in FASTAPI_PORT
+    if parsed_env and parsed_env.api_port is not None:
+        if domain_port != parsed_env.api_port:
+            ui.warning(
+                f"Container port [cyan]{domain_port}[/cyan] differs from "
+                f"[cyan]FASTAPI_PORT={parsed_env.api_port}[/cyan] in your env file. "
+                f"Overriding FASTAPI_PORT to [cyan]{domain_port}[/cyan] in both "
+                f"the env file and the values sent to Dokploy."
+            )
+            overrides["FASTAPI_PORT"] = str(domain_port)
+            env_file_updates["FASTAPI_PORT"] = str(domain_port)
+    elif parsed_env and "FASTAPI_PORT" not in (parsed_env.raw or {}):
+        # No FASTAPI_PORT in env — include it in what we send to Dokploy
+        overrides["FASTAPI_PORT"] = str(domain_port)
+
+    # Postgres user/password: if user changed them away from what's in the env file
+    if parsed_env and parsed_env.postgres and postgres_db:
+        env_pg = parsed_env.postgres
+        # We don't have the final prompted values here (they're inside _setup_postgres),
+        # but we can compare what the db record holds against the env file values.
+        if postgres_db.database_user != env_pg.db_user:
+            ui.warning(
+                f"PostgreSQL user was changed from [cyan]{env_pg.db_user}[/cyan] "
+                f"to [cyan]{postgres_db.database_user}[/cyan]. "
+                f"Overriding POSTGRES_USER in env file."
+            )
+            overrides["POSTGRES_USER"] = postgres_db.database_user
+            env_file_updates["POSTGRES_USER"] = postgres_db.database_user
+
+        if postgres_db.database_password != env_pg.db_password:
+            ui.warning(
+                f"PostgreSQL password was changed. "
+                f"Overriding POSTGRES_PASSWORD in env file."
+            )
+            overrides["POSTGRES_PASSWORD"] = postgres_db.database_password
+            env_file_updates["POSTGRES_PASSWORD"] = postgres_db.database_password
 
     env_content = ""
     if parsed_env and parsed_env.raw:
         env_content = parsed_env.env_content(overrides=overrides)
     elif overrides:
-        # No env file but we still need to inject the DB host
         env_content = "\n".join(f'{k}="{v}"' for k, v in overrides.items())
+
+    # Write back any changes to the env file on disk
+    if env_file and env_file_updates:
+        try:
+            parsed_env.write_back(env_file, env_file_updates)  # type: ignore[union-attr]
+            ui.success(
+                f"Updated [dim]{env_file.name}[/dim] on disk with overridden values."
+            )
+        except Exception as exc:
+            ui.warning(f"Could not update env file on disk: {exc}")
 
     if env_content.strip():
         ui.step("Uploading environment variables to Dokploy…")
@@ -320,7 +416,35 @@ def run_deploy() -> None:
     else:
         ui.warning("No environment variables to upload.")
 
-    # 13. Configure GitHub secrets
+    # 14. Configure domain
+    ui.step(f"Configuring domain [cyan]{domain_host}[/cyan]…")
+    try:
+        existing_domains = client.list_domains(application.application_id)
+        if existing_domains:
+            # Update the first existing domain (most deployments have one)
+            dom = existing_domains[0]
+            client.update_domain(
+                domain_id=dom.domain_id,
+                host=domain_host,
+                port=domain_port,
+                https=domain_https,
+                certificate_type=certificate_type,
+            )
+            ui.success(f"Domain updated: [cyan]{domain_host}[/cyan]")
+        else:
+            client.create_domain(
+                application_id=application.application_id,
+                host=domain_host,
+                port=domain_port,
+                https=domain_https,
+                certificate_type=certificate_type,
+            )
+            ui.success(f"Domain created: [cyan]{domain_host}[/cyan]")
+    except DokployError as e:
+        ui.error(f"Failed to configure domain: {e}")
+        raise SystemExit(1)
+
+    # 15. Configure GitHub secrets
     if setup_gh_secrets and github_repo:
         ui.step(f"Setting GitHub secrets on [cyan]{github_repo}[/cyan]…")
         try:
@@ -348,12 +472,14 @@ def run_deploy() -> None:
         )
         _print_manual_secrets(org.dokploy_url, org.api_key, application.application_id)
 
-    # 14. Done
+    # 16. Done
+    scheme = "https" if domain_https else "http"
     ui.console.print(
         f"\n[bold green]All done![/bold green]  "
         f"Application [cyan]{app_name}[/cyan] is configured in Dokploy.\n"
-        f"Push to your main branch and the [dim]dokploy-sentry[/dim] action "
-        f"will trigger a deployment automatically."
+        f"Live at: [bold cyan]{scheme}://{domain_host}[/bold cyan]\n"
+        f"Push to your main branch and the [dim]SenZmaKi/dokploy-sentry[/dim] action "
+        f"will trigger a deployment automatically if it is configured."
     )
 
 
